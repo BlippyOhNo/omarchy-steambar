@@ -526,11 +526,15 @@ def log_states():
     except OSError:
         return {}
     apps = {}
-    for m in re.finditer(r"^\[[^\]]+\] AppID (\d+) (state changed|App update changed|update started) : (.*)$", text, re.M):
-        a = apps.setdefault(int(m.group(1)), {})
-        kind, value = m.group(2), m.group(3).strip()
+    for m in re.finditer(r"^\[([^\]]+)\] AppID (\d+) (state changed|App update changed|update started) : (.*)$", text, re.M):
+        a = apps.setdefault(int(m.group(2)), {})
+        kind, value = m.group(3), m.group(4).strip()
         if kind == "state changed":
             a["state"] = value
+            try:
+                a["at"] = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"))
+            except ValueError:
+                a["at"] = 0
         elif kind == "App update changed":
             a["phase"] = value
         else:
@@ -599,6 +603,11 @@ def fold_tools(out, order):
     return games
 
 
+# appmanifest StateFlags bits that mean an update is pending or under way:
+# UpdateRequired, UpdateRunning, UpdatePaused, UpdateStarted.
+UPDATE_FLAGS = 2 | 256 | 512 | 1024
+
+
 def downloads():
     states = log_states()
     info = None
@@ -628,7 +637,17 @@ def downloads():
                           else "verifying" if "Verifying" in phase
                           else "preparing" if "Preallocating" in phase or "Reconfiguring" in phase
                           else "downloading")
-            manifest = ci(read_vdf(os.path.join(apps_dir, name)), "AppState")
+            manifest_path = os.path.join(apps_dir, name)
+            manifest = ci(read_vdf(manifest_path), "AppState")
+            # The manifest, written after the log's last word on this app,
+            # says the update is done: the client stopped logging partway
+            # (killed during its install script, say), so trust the manifest.
+            try:
+                flags = int(ci(manifest, "StateFlags") or 0)
+                if flags & 4 and not flags & UPDATE_FLAGS and os.path.getmtime(manifest_path) > st.get("at", 0):
+                    continue
+            except (OSError, ValueError):
+                pass
             total = st.get("stage") or int(ci(manifest, "BytesToStage") or 0)
             staged = disk_bytes(os.path.join(apps_dir, "downloading", str(aid)))
             if info is None:
