@@ -8,7 +8,7 @@
   steam.py store APPID -> {...}                           (a game's store page)
 
 Games come from Steam's own caches, so no API key or sign-in is needed:
-appinfo.vdf for names and types, the image cache (Steam keeps art for every
+the appinfo files for names and types, the image cache (Steam keeps art for every
 game in your library) for ownership, localconfig.vdf for last-played and
 playtime, and the library folders for what's installed. Friends are the
 account's cached friend list in localconfig.vdf, their status scraped from each
@@ -140,20 +140,50 @@ def ci(d, key):
 
 # ---------- binary appinfo.vdf ----------
 def read_appinfo():
-    path = os.path.join(STEAM, "appcache", "appinfo.vdf")
-    with open(path, "rb") as f:
-        d = f.read()
+    """{appid: {"name", "type"}}. Since December 2026 Steam splits its app info
+    over appcache/appinfo/appinfo_00..ff.vdf; before that it was one file."""
+    base = os.path.join(STEAM, "appcache")
+    shards = os.path.join(base, "appinfo")
+    try:
+        names = [n for n in os.listdir(shards) if re.fullmatch(r"appinfo_[0-9a-f]{2}\.vdf", n)]
+    except OSError:
+        names = []
+    if not names:
+        with open(os.path.join(base, "appinfo.vdf"), "rb") as f:
+            return parse_appinfo(f.read())
+    apps, error = {}, None
+    for name in names:
+        # Steam rewrites these as it runs, so one unreadable file only costs
+        # the few apps in it.
+        try:
+            with open(os.path.join(shards, name), "rb") as f:
+                apps.update(parse_appinfo(f.read()))
+        except (OSError, ValueError, IndexError, struct.error) as e:
+            error = e
+    if not apps and error:
+        raise error
+    return apps
+
+
+def parse_appinfo(d):
     magic, _ = struct.unpack_from("<II", d, 0)
     off, strtab = 8, None
-    if magic >= 0x07564429:  # v29+: keys live in a string table at the end
+
+    def strings(pos, n):
+        out = []
+        for _ in range(n):
+            e = d.index(b"\0", pos)
+            out.append(d[pos:e].decode("utf-8", "replace"))
+            pos = e + 1
+        return out
+
+    if magic == 0x07564429:  # v29: keys live in a string table at the end
         so, = struct.unpack_from("<q", d, 8)
         off = 16
         n, = struct.unpack_from("<I", d, so)
-        pos, strtab = so + 4, []
-        for _ in range(n):
-            e = d.index(b"\0", pos)
-            strtab.append(d[pos:e].decode("utf-8", "replace"))
-            pos = e + 1
+        strtab = strings(so + 4, n)
+    elif magic > 0x0756442A:
+        raise ValueError("Steam's app info is in a newer format (%#x)" % magic)
 
     def rkey(pos):
         if strtab is not None:
@@ -186,9 +216,32 @@ def read_appinfo():
                 raise ValueError("appinfo value type %d" % t)
             o[k] = v
 
+    def app(kv):
+        common = kv.get("appinfo", {}).get("common", {})
+        return {"name": common.get("name", ""), "type": str(common.get("type", "")).lower()}
+
+    apps = {}
+    if magic == 0x0756442A:
+        # v30, one file of many: shard number, shard count, app count, then the
+        # byte sizes of three blocks (with the key count before the second) and
+        # a checksum. The blocks: app entries, each starting with appid,
+        # data offset, data size and its own remaining length; key names; app
+        # data, a SHA-1 before each.
+        count, table, nkeys, keybytes, _ = struct.unpack_from("<5I", d, 16)
+        strtab = strings(44 + table, nkeys)
+        data = 44 + table + keybytes
+        pos = 44
+        for _ in range(count):
+            aid, start, _, rest = struct.unpack_from("<4I", d, pos)
+            pos += 16 + rest
+            try:
+                apps[aid] = app(rkv(data + start + 20)[0])
+            except (ValueError, IndexError, struct.error):
+                pass
+        return apps
+
     # v28+ entry header: appid, size, infostate, lastupdated, token, sha1, changenumber, binary sha1
     header = 4 + 4 + 4 + 4 + 8 + 20 + 4 + (20 if magic >= 0x07564428 else 0)
-    apps = {}
     while True:
         aid, = struct.unpack_from("<I", d, off)
         if aid == 0:
@@ -196,8 +249,7 @@ def read_appinfo():
         size, = struct.unpack_from("<I", d, off + 4)
         try:
             kv, _ = rkv(off + header)
-            common = kv.get("appinfo", {}).get("common", {})
-            apps[aid] = {"name": common.get("name", ""), "type": str(common.get("type", "")).lower()}
+            apps[aid] = app(kv)
         except (ValueError, IndexError, struct.error):
             pass
         off += 8 + size
