@@ -98,6 +98,9 @@ function friendChat(accountid) {
   })
 }
 
+// Like Steam's, a group's members and roles are only there while it's active,
+// and it refuses messages without them.
+const active = {}
 function chatGroup(g) {
   const rooms = g.rooms.map(r => ({
     GetRoomID: () => r.id,
@@ -110,7 +113,11 @@ function chatGroup(g) {
   return {
     GetGroupID: () => g.id,
     GetDefaultChatID: () => g.rooms[0].id,
-    GetChatRoom: id => { const r = rooms.find(x => x.GetRoomID() === String(id)); return r ? r.chat() : null },
+    GetChatRoom: id => { const r = rooms.find(x => x.GetRoomID() === String(id)); if (!r) return null
+      const c = r.chat(), send = c.SendChatMessage
+      c.SendChatMessage = async text => { if (active[g.id]) send(text) }
+      return c
+    },
     name: g.name,
     tagline: g.tagline,
     hasAvatarSHA: !!g.avatar,
@@ -118,8 +125,10 @@ function chatGroup(g) {
     memberCountTotal: g.members.length,
     textRoomList: rooms,
     time_last_activity: g.activity,
-    m_bFullStateLoaded: true,
-    memberList: { member_list: g.members.map(id => people[id]).filter(Boolean) },
+    get m_bFullStateLoaded() { return !!active[g.id] },
+    BCanChat: () => !!active[g.id] && !g.readOnly,
+    BCanIMentionAll: () => !!active[g.id],
+    get memberList() { return { member_list: active[g.id] ? g.members.map(id => people[id]).filter(Boolean) : [] } },
   }
 }
 
@@ -143,8 +152,8 @@ globalThis.g_FriendsUIApp = {
     GetFriendChat: (id, create) => friendChat(id),
     currentChatRoomGroups: (world.groupChats || []).map(chatGroup),
     GetChatRoomGroup: id => { const g = (world.groupChats || []).find(x => x.id === String(id)); return g ? chatGroup(g) : null },
-    IncRefActiveChatRoomGroup() {},
-    DecRefActiveChatRoomGroup() {},
+    IncRefActiveChatRoomGroup(id) { setTimeout(() => { active[id] = true }, 20) },
+    DecRefActiveChatRoomGroup(id) { delete active[id] },
     EmoticonStore: {
       is_initialized: true,
       emoticon_list: (world.emoticons || []).map(name => ({ name: name })),

@@ -11,13 +11,14 @@
   steam.py store APPID -> {...}                           (a game's store page)
 
 Games come from Steam's own caches, so no API key or sign-in is needed:
-appinfo.vdf for names and types, the image cache (Steam keeps art for every
+the appinfo files for names and types, the image cache (Steam keeps art for every
 game in your library) for ownership, localconfig.vdf for last-played and
 playtime, and the library folders for what's installed. Friends are the
 account's cached friend list in localconfig.vdf, their status scraped from each
 friend's public Steam Community mini-profile -- or, when STEAM_API_KEY is set,
 the real friend list and presence from the Steam Web API.
 """
+import glob
 import html
 import json
 import os
@@ -163,17 +164,33 @@ def ci(d, key):
 
 
 # ---------- binary appinfo.vdf ----------
+def appinfo_files():
+    """Where Steam keeps its app details: appcache/appinfo/appinfo_00.vdf to
+    _ff.vdf in newer clients, one appcache/appinfo.vdf before that."""
+    base = os.path.join(STEAM, "appcache")
+    shards = sorted(glob.glob(os.path.join(glob.escape(base), "appinfo", "appinfo_*.vdf")))
+    return shards or [p for p in [os.path.join(base, "appinfo.vdf")] if os.path.exists(p)]
+
+
 def read_appinfo():
-    """{appid: {name, type}} from appinfo.vdf. Parsing it takes ~0.5 s, so the
-    result is kept until Steam rewrites the file (its size or time changes)."""
-    path = os.path.join(STEAM, "appcache", "appinfo.vdf")
-    st = os.stat(path)
-    stamp = "%d:%d" % (st.st_mtime_ns, st.st_size)
-    saved = read_json(os.path.join(CACHE, "appinfo.json"))
-    if isinstance(saved, dict) and saved.get("stamp") == stamp and isinstance(saved.get("apps"), dict):
-        return {int(k): v for k, v in saved["apps"].items()}
-    apps = parse_appinfo(path)
-    write_json(os.path.join(CACHE, "appinfo.json"), {"stamp": stamp, "apps": apps})
+    """{appid: {name, type}} from Steam's appinfo files. Parsing them all takes
+    ~0.5 s, so each file's result is kept until Steam rewrites that file (its
+    size or time changes)."""
+    saved = obj(obj(read_json(os.path.join(CACHE, "appinfo.json"))).get("files"))
+    files, apps = {}, {}
+    for path in appinfo_files():
+        try:
+            st = os.stat(path)
+            stamp = "%d:%d" % (st.st_mtime_ns, st.st_size)
+            entry = obj(saved.get(path))
+            if entry.get("stamp") != stamp or not isinstance(entry.get("apps"), dict):
+                entry = {"stamp": stamp, "apps": parse_appinfo(path)}
+        except (OSError, ValueError, IndexError, struct.error):
+            continue  # being rewritten, or not readable: try again next time
+        files[path] = entry
+        apps.update((int(k), v) for k, v in entry["apps"].items())
+    if files != saved:
+        write_json(os.path.join(CACHE, "appinfo.json"), {"files": files})
     return apps
 
 
@@ -181,16 +198,15 @@ def parse_appinfo(path):
     with open(path, "rb") as f:
         d = f.read()
     magic, _ = struct.unpack_from("<II", d, 0)
-    off, strtab = 8, None
-    if magic >= 0x07564429:  # v29+: keys live in a string table at the end
-        so, = struct.unpack_from("<q", d, 8)
-        off = 16
-        n, = struct.unpack_from("<I", d, so)
-        pos, strtab = so + 4, []
+    strtab = None
+
+    def read_strings(pos, n):
+        out = []
         for _ in range(n):
             e = d.index(b"\0", pos)
-            strtab.append(d[pos:e].decode("utf-8", "replace"))
+            out.append(d[pos:e].decode("utf-8", "replace"))
             pos = e + 1
+        return out
 
     def rkey(pos):
         if strtab is not None:
@@ -223,20 +239,46 @@ def parse_appinfo(path):
                 raise ValueError("appinfo value type %d" % t)
             o[k] = v
 
+    apps = {}
+
+    def add(aid, pos):
+        try:
+            kv, _ = rkv(pos)
+            common = kv.get("appinfo", {}).get("common", {})
+            apps[aid] = {"name": common.get("name", ""), "type": str(common.get("type", "")).lower()}
+        except (ValueError, IndexError, struct.error):
+            pass
+
+    if magic == 0x0756442A:
+        # v42, one of 256 files: magic, version, file number, file count, app
+        # count, index size, string count, strings size, data size, 8 bytes of
+        # hash. Then an index entry per app (appid, data offset, data size, how
+        # many bytes the rest of the entry takes), the key strings, and each
+        # app's data after its sha1.
+        count, index, nstrings, strings = struct.unpack_from("<4I", d, 16)
+        strtab = read_strings(44 + index, nstrings)
+        entry = 44
+        for _ in range(count):
+            aid, start, _, rest = struct.unpack_from("<4I", d, entry)
+            add(aid, 44 + index + strings + start + 20)
+            entry += 16 + rest
+        return apps
+    if magic not in (0x07564427, 0x07564428, 0x07564429):
+        raise ValueError("unknown appinfo format %08x" % magic)
+
+    off = 8
+    if magic == 0x07564429:  # v29: keys live in a string table at the end
+        so, = struct.unpack_from("<q", d, 8)
+        off = 16
+        strtab = read_strings(so + 4, struct.unpack_from("<I", d, so)[0])
     # v28+ entry header: appid, size, infostate, lastupdated, token, sha1, changenumber, binary sha1
     header = 4 + 4 + 4 + 4 + 8 + 20 + 4 + (20 if magic >= 0x07564428 else 0)
-    apps = {}
     while True:
         aid, = struct.unpack_from("<I", d, off)
         if aid == 0:
             break
         size, = struct.unpack_from("<I", d, off + 4)
-        try:
-            kv, _ = rkv(off + header)
-            common = kv.get("appinfo", {}).get("common", {})
-            apps[aid] = {"name": common.get("name", ""), "type": str(common.get("type", "")).lower()}
-        except (ValueError, IndexError, struct.error):
-            pass
+        add(aid, off + header)
         off += 8 + size
     return apps
 
@@ -314,6 +356,8 @@ def games():
     if not user:
         return {"error": "No Steam account found on this computer"}
     info = read_appinfo()
+    if not info:
+        return {"error": "Can't read Steam's list of games. Starting Steam once may fix it."}
     apps = ci(ci(ci(ci(ci(localconfig(user), "UserLocalConfigStore"), "Software"), "Valve"), "Steam"), "apps")
     played = {}
     for k, v in apps.items() if isinstance(apps, dict) else []:

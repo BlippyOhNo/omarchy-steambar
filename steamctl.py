@@ -26,6 +26,7 @@ client's own UI uses. This is how Decky Loader talks to Steam too.
                                     -> react to a message (or take it back)
   steamctl.py emoticons             -> the emoticons you can react with, recent first
   steamctl.py send <accountid>      -> send the chat message read from stdin
+  steamctl.py send <groupid:roomid> [ids]  -> the same to a group chat (ids: the members picked for its @mentions)
                                        (never argv, where other users can see it)
   steamctl.py wizard-state          -> install wizard state (8 = showing a EULA)
   steamctl.py eval '<js>'           -> JSON result of the expression
@@ -477,7 +478,7 @@ CHAT_JS = """
     .replace(/\\[img[^\\]]*\\](.*?)\\[\\/img\\]/g, "(image) $1")
     .replace(/\\[\\/?[a-z]+[^\\]]*\\]/gi, "")
     .replace(/\\u0001/g, "[")
-  const html = %(html)s
+  const html = (render => s => render(s, me))(%(html)s)
   const embeds = %(embeds)s
   // Who wrote each message: group chats show the sender's name.
   const persona = %(persona)s
@@ -516,8 +517,10 @@ CHAT_JS = """
 """
 
 # The same BBCode as Qt StyledText for the chat bubble: clickable links
-# (tagged and bare), inline emoticons and stickers, basic bold/italic.
-HTML_JS = r"""(s => {
+# (tagged and bare), inline emoticons and stickers, basic bold/italic, and
+# @mentions. Those get the colour "@mention", or "@mention-me" when they're for
+# you (account id me): Panel.qml puts the theme's colours in.
+HTML_JS = r"""((s, me) => {
   const CDN = "https://steamcommunity-a.akamaihd.net/economy/"
   const KNOWN = /^(spoiler|code|quote|pre|noparse|strike|s|h[1-6]|list|olist|table|tr|td|th|hr|flip|random|lobbyinvite|gameinvite|tradeoffer|broadcastinvite|giphy|video|og|embed|mention|roomeffect|reply|sticker|emoticon|img|url)$/
   const esc = t => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;")
@@ -562,6 +565,14 @@ HTML_JS = r"""(s => {
       const src = arg(a, "src") || s.slice(last, end < 0 ? s.length : end)
       out.push(link(src, "(image)"))
       last = re.lastIndex = end < 0 ? s.length : end + 6
+    } else if (tag === "mention" && !close && !inUrl) {
+      // [mention=accountid]@Name[/mention], or =here / =all for everyone.
+      const end = s.indexOf("[/mention]", last)
+      const name = s.slice(last, end < 0 ? s.length : end).replace(/\u0001/g, "[").replace(/\\(.)/g, "$1")
+      const who = a.slice(1).replace(/^"|"$/g, "")
+      const forMe = who === "here" || who === "all" || who === String(me)
+      out.push('<b><font color="@mention' + (forMe ? "-me" : "") + '">' + esc(name) + "</font></b>")
+      last = re.lastIndex = end < 0 ? s.length : end + 10
     } else if (tag === "url") {
       if (!close) inUrl = { href: a.charAt(0) === "=" ? a.slice(1).replace(/^"|"$/g, "") : "", label: "" }
       else if (inUrl) {
@@ -649,7 +660,7 @@ EMBEDS_JS = r"""(s => {
   // Any other Steam tag ([roomeffect], ...) becomes a card
   // listing what it carries, with the original to copy. Plain bracketed
   // text like [brb] has no closing tag or fields, so it stays as typed.
-  const RENDERED = /^(url|b|i|u|emoticon|sticker)$/i
+  const RENDERED = /^(url|b|i|u|emoticon|sticker|mention)$/i
   const fields = a => {
     const out = []
     a = a || ""
@@ -738,7 +749,9 @@ MEMBERS_JS = """
     const persona = %(persona)s
     const rank = { "in-game": 0, online: 1, busy: 2, away: 2, offline: 3 }
     return Array.from((g.memberList && g.memberList.member_list) || []).map(f => {
-      return Object.assign(persona.of(f), { isFriend: !!f.is_friend })
+      return Object.assign(persona.of(f), {
+        isFriend: !!f.is_friend, isSelf: f.accountid === g_FriendsUIApp.FriendStore.self.accountid,
+      })
     }).sort((a, b) => (rank[a.state] - rank[b.state]) || a.name.toLowerCase().localeCompare(b.name.toLowerCase()))
   } finally {
     cs.DecRefActiveChatRoomGroup(id, true)
@@ -772,12 +785,69 @@ EMOTICONS_JS = """
 })()
 """
 
+# "@Name" typed in a group chat as the mention tag Steam sends for it. Names
+# can hold spaces, so the longest one that fits wins; when members share a name,
+# one you picked (account ids), then a real name over your nickname for someone.
+# all: whether you may mention everyone (@all, @online).
+MENTIONS_JS = r"""((text, members, all, picked) => {
+  const names = []
+  for (const f of members) {
+    const persona = (f.m_persona && f.m_persona.m_strPlayerName) || f.display_name
+    if (!persona) continue
+    for (const n of new Set([persona, f.display_name, f.m_strNickname]))
+      if (n) names.push({ key: n, id: f.accountid, name: persona,
+        rank: picked.includes(f.accountid) ? 0 : n === persona ? 1 : 2 })
+  }
+  if (all) names.push({ key: "online", id: "here", name: "online", rank: 1 }, { key: "all", id: "all", name: "all", rank: 1 })
+  names.sort((a, b) => b.key.length - a.key.length || a.rank - b.rank)
+  let out = "", i = 0
+  while (i < text.length) {
+    const hit = text[i] === "@" && (i === 0 || /[\s(]/.test(text[i - 1])) && names.find(n => {
+      const end = i + 1 + n.key.length
+      return text.slice(i + 1, end).toLowerCase() === n.key.toLowerCase() && !/^[\p{L}\p{N}_]/u.test(text.slice(end))
+    })
+    if (hit) {
+      out += "[mention=" + hit.id + "]@" + hit.name.replace(/[\[\\]/g, "\\$&") + "[/mention]"
+      i += 1 + hit.key.length
+    } else out += text[i++]
+  }
+  return out
+})"""
+
+# Steam only knows whether you may write in a group once its members and roles
+# are loaded, and refuses the message until then. They load while the group is
+# active, so hold it active around the send (as MEMBERS_JS does).
 SEND_JS = """
-(() => {
+(async () => {
   const chat = %(target)s
   if (!chat) throw new Error("That chat isn't available")
-  chat.SendChatMessage(%(text)s)
-  return "sent"
+  let text = %(text)s
+  const cs = g_FriendsUIApp.ChatStore
+  const g = %(group)s
+  const id = g && g.GetGroupID()
+  let sending
+  if (g) cs.IncRefActiveChatRoomGroup(id, true)
+  try {
+    if (g) {
+      for (let i = 0; i < 50 && !g.m_bFullStateLoaded; i++) await new Promise(r => setTimeout(r, 100))
+      if (!g.m_bFullStateLoaded) throw new Error("Steam didn't load the group. Try again.")
+      if (!g.BCanChat()) throw new Error("You don't have permission to chat in this group")
+      text = (%(mentions)s)(text, Array.from((g.memberList && g.memberList.member_list) || []), g.BCanIMentionAll(), %(picked)s)
+    }
+    // SendChatMessage keeps failures to itself, but marks them on the copy of
+    // the message it adds to the chat straight away.
+    sending = chat.SendChatMessage(text)
+    const echo = chat.chat_messages[chat.chat_messages.length - 1]
+    const done = await Promise.race([Promise.resolve(sending).then(() => true), new Promise(r => setTimeout(r, 6000))])
+    const why = echo && echo.eErrorSending
+    if (why) throw new Error({ 2: "you aren't friends", 3: "you don't have permission to chat in this group",
+      4: "too many messages, wait a moment" }[why] || "Steam didn't accept it")
+    // Steam keeps retrying for a minute; the chat shows how that ends.
+    return done ? "sent" : "sending"
+  } finally {
+    // Letting go unloads the chat, so not while Steam is still sending.
+    if (g) Promise.resolve(sending).catch(() => {}).then(() => cs.DecRefActiveChatRoomGroup(id, true))
+  }
 })()
 """
 
@@ -1011,7 +1081,11 @@ def main(argv):
     if cmd == "emoticons":
         return evaluate(EMOTICONS_JS)
     if cmd == "send":
-        return evaluate(SEND_JS % {"target": chat_target(argv[2]), "text": json.dumps(sys.stdin.read())})
+        target = chat_target(argv[2])
+        picked = [int(digits(i, "member")) for i in argv[3].split(",")] if len(argv) > 3 else []
+        group = 'cs.GetChatRoomGroup("%s")' % argv[2].split(":")[0] if ":" in argv[2] else "null"
+        return evaluate(SEND_JS % {"target": target, "group": group, "mentions": MENTIONS_JS, "picked": json.dumps(picked),
+                                   "text": json.dumps(sys.stdin.read())})
     if cmd == "invite":
         # invite <account>: to the game you're in, as Steam's friend menu does.
         return evaluate(INVITE_JS % {"account": int(digits(argv[2], "friend")), "invite": INVITE_OPTIONS_JS})

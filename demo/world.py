@@ -141,8 +141,8 @@ def text_vdf(d, depth=0):
 
 
 def appinfo_vdf(apps, version=29):
-    """A binary appinfo.vdf for {appid: (name, type)}: v29 keeps keys in a
-    string table at the end, v28 inline."""
+    """A binary appinfo file for {appid: (name, type)}: v28 keeps keys inline,
+    v29 in a string table at the end, v42 (one of 256 files) in one before the data."""
     strings = []
 
     def key(k):
@@ -162,6 +162,17 @@ def appinfo_vdf(apps, version=29):
             else:
                 out += b"\x01" + key(k) + str(v).encode() + b"\0"
         return out + b"\x08"
+
+    if version == 42:
+        index = data = b""
+        for appid, (name, kind) in apps.items():
+            app = b"\0" * 20 + kv({"appinfo": {"appid": appid, "common": {"name": name, "type": kind}}})
+            rest = 64 + 4 * (appid % 3)  # Steam's entries vary in length too
+            index += struct.pack("<4I", appid, len(data), len(app), rest) + b"\0" * rest
+            data += app
+        table = b"".join(s.encode() + b"\0" for s in strings)
+        return struct.pack("<9I8x", 0x0756442A, 1, 0, 256, len(apps), len(index), len(strings), len(table), len(data)) \
+            + index + table + data
 
     body = b""
     for appid, (name, kind) in apps.items():
@@ -443,7 +454,7 @@ def chats(now):
         (1007, at(32), "me, after dinner", [(1, ":steamthumbsup:", 3, False)]),
         (1002, at(35), "count me in. bringing snacks for the drop pod", []),
         (1005, at(50), "can't make it, raid night clash [emoticon]steamsad[/emoticon]", []),
-        (2002, at(70), "@Blip you hosting?", []),
+        (2002, at(70), "[mention=1000]@Blip[/mention] you hosting?", []),
         (1001, at(75), "yep, lobby at 8 [steamstore]https://store.steampowered.com/app/548430/[/steamstore]", [(1, ":steamhappy:", 4, False)]),
     ]
 

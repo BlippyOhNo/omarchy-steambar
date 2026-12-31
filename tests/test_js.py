@@ -45,6 +45,13 @@ class Html(unittest.TestCase):
     def test_formatting(self):
         self.assertEqual(self.html("[b]bold[/b] [i]it[/i]"), "<b>bold</b> <i>it</i>")
 
+    def test_mentions(self):
+        self.assertEqual(self.html("[mention=5]@\\[MOS] Az <3[/mention] hi"),
+                         '<b><font color="@mention">@[MOS] Az &lt;3</font></b> hi')
+        for who, me in (("7", 7), ("here", 7), ("all", 7)):
+            out = js("(%s)(%s, %d)" % (steamctl.HTML_JS, json.dumps("[mention=%s]@x[/mention]" % who), me))
+            self.assertIn('"@mention-me"', out)
+
     def test_unknown_and_escaped_brackets_stay_as_typed(self):
         self.assertEqual(self.html("[brb] back soon"), "[brb] back soon")
         self.assertEqual(self.html("\\[b]not bold\\[/b]"), "[b]not bold[/b]")
@@ -113,9 +120,53 @@ class Embeds(unittest.TestCase):
         self.assertEqual(self.card('[roomeffect type="confetti"]')["fields"], [["type", "confetti"]])
 
     def test_plain_brackets_and_formatting_stay(self):
+        mention = "[mention=5]@\\[MOS] Az[/mention] hi"
+        self.assertEqual(self.embeds(mention), {"rest": mention, "cards": []})
         out = self.embeds("[brb] [b]back[/b] [url=https://x.org]x[/url]")
         self.assertEqual(out["cards"], [])
         self.assertEqual(out["rest"], "[brb] [b]back[/b] [url=https://x.org]x[/url]")
+
+
+@unittest.skipUnless(support.has_js(), "needs Node or Bun")
+class Mentions(unittest.TestCase):
+    """MENTIONS_JS: typed @names as Steam's mention tags."""
+    MEMBERS = [{"accountid": 1, "display_name": "Sam", "m_persona": {"m_strPlayerName": "Sam"}},
+               {"accountid": 2, "display_name": "Boss", "m_persona": {"m_strPlayerName": "Sam Hill"}},
+               {"accountid": 3, "display_name": "[MOS] Az", "m_persona": {"m_strPlayerName": "[MOS] Az"}}]
+
+    @classmethod
+    def setUpClass(cls):
+        support.demo_account()
+
+    def convert(self, text, everyone=True, picked=(), members=None):
+        return js("(%s)(%s, %s, %s, %s)" % (steamctl.MENTIONS_JS, json.dumps(text), json.dumps(members or self.MEMBERS),
+                                             json.dumps(everyone), json.dumps(picked)))
+
+    def test_names(self):
+        self.assertEqual(self.convert("@sam, @Sam Hill!"), "[mention=1]@Sam[/mention], [mention=2]@Sam Hill[/mention]!")
+        self.assertEqual(self.convert("hi @[MOS] Az"), "hi [mention=3]@\\[MOS] Az[/mention]")
+
+    def test_nicknames_stay_private(self):
+        self.assertEqual(self.convert("@boss"), "[mention=2]@Sam Hill[/mention]")
+
+    def test_shared_names(self):
+        bobs = [{"accountid": 1, "display_name": "Bob", "m_persona": {"m_strPlayerName": "Xavier"}},
+                {"accountid": 2, "display_name": "Bob", "m_persona": {"m_strPlayerName": "Bob"}},
+                {"accountid": 3, "display_name": "Bob", "m_persona": {"m_strPlayerName": "Bob"}}]
+        self.assertEqual(self.convert("@bob", members=bobs), "[mention=2]@Bob[/mention]")
+        self.assertEqual(self.convert("@bob", members=bobs, picked=[3]), "[mention=3]@Bob[/mention]")
+
+    def test_names_that_grow_in_lower_case(self):
+        members = [{"accountid": 1, "display_name": "\u0130smail", "m_persona": {"m_strPlayerName": "\u0130smail"}}]
+        self.assertEqual(self.convert("@\u0130smail hi", members=members), "[mention=1]@\u0130smail[/mention] hi")
+
+    def test_other_ats_stay_as_typed(self):
+        for text in ("@Samuel", "me@sam", "https://x.org/@sam", "@nobody", "@"):
+            self.assertEqual(self.convert(text), text)
+
+    def test_everyone_needs_permission(self):
+        self.assertEqual(self.convert("@all @online"), "[mention=all]@all[/mention] [mention=here]@online[/mention]")
+        self.assertEqual(self.convert("@all", False), "@all")
 
 
 @unittest.skipUnless(support.has_js(), "needs Node or Bun")

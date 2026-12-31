@@ -64,6 +64,39 @@ class AppInfo(unittest.TestCase):
     def test_v28_inline_keys(self):
         self.check(28)
 
+    def test_v42_one_of_many_files(self):
+        self.check(42)
+
+    def test_unknown_format_is_an_error(self):
+        path = os.path.join(support.TMP, "appinfo-new.vdf")
+        with open(path, "wb") as f:
+            f.write(b"\x2b\x44\x56\x07" + b"\0" * 60)
+        self.assertRaises(ValueError, steam.parse_appinfo, path)
+
+    def test_split_files(self):
+        """Newer clients: appcache/appinfo/appinfo_XX.vdf, each cached by itself."""
+        support.fresh_cache()
+        root = os.path.join(support.TMP, "split")
+        folder = os.path.join(root, "appcache", "appinfo")
+        os.makedirs(folder)
+
+        def write(n, apps):
+            with open(os.path.join(folder, "appinfo_%02x.vdf" % n), "wb") as f:
+                f.write(world.appinfo_vdf(apps, 42))
+        write(0, {10: ("Counter-Strike", "Game")})
+        write(255, {620: ("Portal 2", "Game")})
+        with mock.patch.object(steam, "STEAM", root), mock.patch.object(steam, "CACHE", os.path.join(root, "cache")):
+            self.assertEqual({k: v["name"] for k, v in steam.read_appinfo().items()}, {10: "Counter-Strike", 620: "Portal 2"})
+            write(255, {620: ("Portal Two", "Game")})
+            with mock.patch.object(steam, "parse_appinfo", wraps=steam.parse_appinfo) as parse:
+                self.assertEqual(steam.read_appinfo()[620]["name"], "Portal Two")
+                parse.assert_called_once()
+
+    def test_no_files(self):
+        with mock.patch.object(steam, "STEAM", os.path.join(support.TMP, "nowhere")), \
+                mock.patch.object(steam, "CACHE", os.path.join(support.TMP, "nowhere-cache")):
+            self.assertEqual(steam.read_appinfo(), {})
+
 
 class DemoSteam(unittest.TestCase):
     """steam.py's readers against the demo account's Steam folder."""

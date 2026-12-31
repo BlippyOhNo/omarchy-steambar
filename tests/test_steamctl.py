@@ -249,6 +249,25 @@ class Commands(unittest.TestCase):
         last = self.run_cmd("chat", "1006")["messages"][-1]
         self.assertEqual((last["text"], last["mine"]), ("on my way", True))
 
+    def send_to_group(self, text):
+        with mock.patch.object(steamctl.sys, "stdin", mock.Mock(read=lambda: text)):
+            return self.run_cmd("send", "501:5011")
+
+    def test_send_to_a_group(self):
+        self.assertEqual(self.send_to_group("on my way @Gravel Gus"), "sent")
+        last = self.run_cmd("chat", "501:5011")["messages"][-1]
+        self.assertEqual((last["text"], last["mine"], last["cards"]), ("on my way @Gravel Gus", True, []))
+        self.assertIn('<font color="@mention">@Gravel Gus</font>', last["html"])
+
+    def test_send_to_a_group_without_permission(self):
+        with open(self.world) as f:
+            world = json.load(f)
+        next(g for g in world["groupChats"] if g["id"] == "501")["readOnly"] = True
+        with open(self.world, "w") as f:
+            json.dump(world, f)
+        with self.assertRaisesRegex(RuntimeError, "permission"):
+            self.send_to_group("hello")
+
     def test_react_and_take_back(self):
         message = self.run_cmd("chat", "1001")["messages"][0]
         args = ["react", "1001", str(message["ts"]), str(message["ordinal"]), "1", ":steamhappy:"]

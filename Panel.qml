@@ -5963,12 +5963,69 @@ Panel {
       chatInput.text = ""
       error = ""
       // Shown straight away (dimmed) until Steam's copy comes back.
+      var key = "local:" + Date.now(), to = target
+      var args = ["send", target]
+      if (group && mentionPicks.length) args.push(mentionPicks.join(","))
+      mentionPicks = []
       messages = messages.concat([{ mine: true, text: text, ts: Date.now() / 1000,
-        key: "local:" + Date.now(), pending: true, failed: false, showDay: false }])
-      root.runCtl(["send", target], text, function(ok, value, err) {
-        if (!ok) cv.error = "Couldn't send: " + err
+        key: key, pending: true, failed: false, showDay: false }])
+      root.runCtl(args, text, function(ok, value, err) {
+        if (cv.target !== to) return
+        if (!ok) {
+          cv.error = "Couldn't send: " + err
+          // Steam may have nothing to show for it: give the text back.
+          cv.messages = cv.messages.filter(function(m) { return m.key !== key })
+          cv.signature = ""
+          if (chatInput.text === "") chatInput.text = text
+        }
         cv.refresh()
       })
+    }
+
+    // Typing "@" in a group chat suggests its members. Picking one writes
+    // "@Name", which steamctl.py turns into Steam's mention tag on sending.
+    readonly property int mentionAt: {
+      if (!group) return -1
+      var before = chatInput.text.slice(0, chatInput.cursorPosition)
+      var at = before.lastIndexOf("@")
+      return at > 0 && !/[\s(]/.test(before.charAt(at - 1)) ? -1 : at
+    }
+    readonly property string mentionQuery: mentionAt < 0 ? ""
+      : chatInput.text.slice(mentionAt + 1, chatInput.cursorPosition).toLowerCase()
+    // Where the "@" is whose suggestions are done with (picked, or Escape).
+    property int mentionDismissed: -1
+    property int mentionIndex: 0
+    // Account ids of the members picked for this message, as names can clash.
+    property var mentionPicks: []
+    readonly property var mentionMatches: {
+      var q = mentionQuery
+      if (mentionAt < 0 || mentionAt === mentionDismissed || /^\s/.test(q)) return []
+      // Written out in full: Enter should send, not pick someone.
+      var typed = q.trim()
+      if (typed === "all" || typed === "online") return []
+      var first = [], rest = []
+      for (var i = 0; i < members.length; i++) {
+        var m = members[i]
+        if (m.isSelf) continue
+        var names = [m.name, m.personaName || m.name].map(function(n) { return n.toLowerCase() })
+        if (typed !== "" && names.indexOf(typed) >= 0) return []
+        if (names[0].indexOf(q) === 0 || names[1].indexOf(q) === 0) first.push(m)
+        else if (names[0].indexOf(q) >= 0 || names[1].indexOf(q) >= 0) rest.push(m)
+      }
+      return first.concat(rest).slice(0, 6)
+    }
+    onMentionQueryChanged: mentionIndex = 0
+    onMentionAtChanged: { mentionIndex = 0; mentionDismissed = -1 }
+
+    function pickMention(member) {
+      if (!member) return
+      var at = mentionAt
+      mentionPicks = mentionPicks.concat([member.accountid])
+      var start = chatInput.text.slice(0, at) + "@" + (member.personaName || member.name) + " "
+      chatInput.text = start + chatInput.text.slice(chatInput.cursorPosition)
+      chatInput.cursorPosition = start.length
+      mentionDismissed = at
+      chatInput.forceActiveFocus()
     }
 
     // Clicking a reaction under a message adds yours, or takes it back.
@@ -6014,6 +6071,7 @@ Panel {
 
     onTargetChanged: {
       pickerMessage = null
+      mentionPicks = []
       messages = []
       signature = ""
       loaded = false
@@ -6255,6 +6313,7 @@ Panel {
       }
 
       RowLayout {
+        id: inputRow
         Layout.fillWidth: true
         spacing: Style.space(6)
 
@@ -6267,7 +6326,14 @@ Panel {
           font.pixelSize: Style.font.bodySmall
 
           Keys.onPressed: function(event) {
-            if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+            var matches = cv.mentionMatches
+            if (matches.length && [Qt.Key_Up, Qt.Key_Down, Qt.Key_Return, Qt.Key_Enter, Qt.Key_Tab, Qt.Key_Escape].indexOf(event.key) >= 0) {
+              if (event.key === Qt.Key_Up) cv.mentionIndex = (cv.mentionIndex + matches.length - 1) % matches.length
+              else if (event.key === Qt.Key_Down) cv.mentionIndex = (cv.mentionIndex + 1) % matches.length
+              else if (event.key === Qt.Key_Escape) cv.mentionDismissed = cv.mentionAt
+              else cv.pickMention(matches[Math.min(cv.mentionIndex, matches.length - 1)])
+              event.accepted = true
+            } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
               cv.send()
               event.accepted = true
             } else if (event.key === Qt.Key_Escape) {
@@ -6288,6 +6354,74 @@ Panel {
           foreground: chatInput.text.trim() !== "" ? root.onlineColor : root.dim
           fontSize: Style.font.body
           onClicked: { cv.send(); chatInput.forceActiveFocus() }
+        }
+      }
+    }
+
+    // Members to mention, over the message box.
+    Rectangle {
+      visible: cv.mentionMatches.length > 0 && chatInput.activeFocus
+      z: 19
+      x: inputRow.x
+      y: inputRow.y - height - Style.space(4)
+      width: Math.min(cv.width, Style.space(260))
+      height: mentionCol.implicitHeight + Style.space(8)
+      radius: Style.space(8)
+      color: Color.background
+      border.width: 1
+      border.color: Util.alpha(root.foreground, 0.25)
+
+      Column {
+        id: mentionCol
+        x: Style.space(4)
+        y: Style.space(4)
+        width: parent.width - Style.space(8)
+
+        Repeater {
+          model: cv.mentionMatches
+          delegate: Rectangle {
+            id: suggestion
+            required property var modelData
+            required property int index
+            width: mentionCol.width
+            height: Style.space(28)
+            radius: Style.space(6)
+            color: Util.alpha(root.foreground, index === cv.mentionIndex ? 0.14 : suggestionMouse.containsMouse ? 0.07 : 0)
+
+            ArtBox {
+              id: suggestionArt
+              x: Style.space(4)
+              anchors.verticalCenter: parent.verticalCenter
+              source: suggestion.modelData.avatar
+              sourceWidth: 32
+              width: Style.space(20)
+              height: width
+              radius: Style.space(3)
+            }
+
+            Text {
+              anchors.left: suggestionArt.right
+              anchors.leftMargin: Style.space(8)
+              anchors.right: parent.right
+              anchors.rightMargin: Style.space(4)
+              anchors.verticalCenter: parent.verticalCenter
+              textFormat: Text.PlainText
+              text: suggestion.modelData.name
+                + (suggestion.modelData.personaName ? "  (" + suggestion.modelData.personaName + ")" : "")
+              color: suggestion.modelData.state === "offline" ? root.dim : root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              elide: Text.ElideRight
+            }
+
+            MouseArea {
+              id: suggestionMouse
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: cv.pickMention(suggestion.modelData)
+            }
+          }
         }
       }
     }
@@ -6523,7 +6657,9 @@ Panel {
           // steamctl.py sends a StyledText copy with links and emoticons; the
           // local echo of a message you just sent is plain until Steam's arrives.
           textFormat: cb.message && cb.message.html !== undefined ? Text.StyledText : Text.PlainText
-          text: !cb.message ? "" : cb.message.html !== undefined ? cb.message.html : cb.message.text
+          // Mentions come with stand-in colours; ones for you stand out.
+          text: !cb.message ? "" : cb.message.html === undefined ? cb.message.text
+            : cb.message.html.replace(/"@mention"/g, '"' + root.onlineColor + '"').replace(/"@mention-me"/g, '"' + root.warnColor + '"')
           wrapMode: Text.Wrap
           color: root.foreground
           linkColor: root.foreground

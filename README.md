@@ -41,6 +41,8 @@ A bar widget for [Omarchy](https://omarchy.org)'s shell that puts Steam in a pop
   first, with unread counts and `@` mentions.
 - Open one to see its members as avatars (online first), read and write in it, switch between its
   rooms, or pop it out into its own window.
+- Type `@` to mention a member: pick with the arrow keys and `Enter`, or click. Mentions of you are
+  highlighted.
 
 ### Library
 
@@ -200,7 +202,7 @@ python3 -m unittest discover -s tests
 ```
 
 These use only the standard library, plus Node or Bun for the tests of the scripts sent to Steam.
-They cover the cache, Steam's file formats (text VDF, binary `appinfo.vdf`), the library,
+They cover the cache, Steam's file formats (text VDF, binary `appinfo` files), the library,
 downloads, friends, store parsing, the debug-port WebSocket, every `steamctl.py` command against
 the stand-in client, and the chat's BBCode handling. They run offline on a throwaway demo account
 and don't touch your Steam or the widget's cache.
